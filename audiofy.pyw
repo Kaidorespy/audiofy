@@ -13,9 +13,11 @@ import json
 import shutil
 import zipfile
 import urllib.request
+import time
 from pathlib import Path
 
 FFMPEG_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+APP_VERSION = "2.0-dev"
 
 def resource_path(relative_path):
     """Get absolute path to resource, works for dev and for PyInstaller"""
@@ -34,14 +36,59 @@ def get_config_path():
 
 def load_config():
     try:
-        with open(get_config_path(), 'r') as f:
+        with open(get_config_path(), 'r', encoding='utf-8') as f:
             return json.load(f)
-    except:
+    except (OSError, json.JSONDecodeError):
         return {}
 
 def save_config(config):
-    with open(get_config_path(), 'w') as f:
-        json.dump(config, f)
+    config_path = get_config_path()
+    temp_path = config_path + '.tmp'
+    with open(temp_path, 'w', encoding='utf-8') as f:
+        json.dump(config, f, indent=2)
+    os.replace(temp_path, config_path)
+
+def get_output_path(input_path, fmt):
+    """Return a non-destructive output path next to the input file."""
+    input_path = Path(input_path)
+    candidate = input_path.with_suffix(f".{fmt}")
+    if candidate != input_path and not candidate.exists():
+        return candidate
+
+    counter = 1
+    while True:
+        candidate = input_path.with_name(f"{input_path.stem} ({counter}).{fmt}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+def format_duration(seconds):
+    """Format a duration for a compact UI countdown."""
+    if seconds is None or seconds < 0:
+        return "--"
+    seconds = int(round(seconds))
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    if minutes:
+        return f"{minutes}m {seconds:02d}s"
+    return f"{seconds}s"
+
+def build_ffmpeg_args(ffmpeg, input_path, output_path, fmt, bitrate):
+    """Build the FFmpeg command for a conversion."""
+    args = [ffmpeg, "-i", str(input_path), "-vn"]
+    if fmt == "mp3":
+        args += ["-acodec", "libmp3lame", "-b:a", f"{bitrate}k"]
+    elif fmt == "ogg":
+        args += ["-acodec", "libvorbis", "-q:a", "8"]
+    elif fmt == "flac":
+        args += ["-acodec", "flac", "-compression_level", "8"]
+    elif fmt == "wav":
+        args += ["-acodec", "pcm_s24le"]
+    else:
+        raise ValueError(f"unsupported format: {fmt}")
+    return args + ["-map_metadata", "-1", "-n", str(output_path)]
 
 def find_ffmpeg():
     """Find ffmpeg, returns (ffmpeg_path, ffprobe_path) or (None, None)"""
@@ -189,10 +236,14 @@ class FFmpegSetupDialog:
             self.dialog.after(0, lambda: self.progress_label.config(text="extracting..."))
             with zipfile.ZipFile(zip_path, 'r') as zf:
                 # find the bin folder inside the zip
+                bin_folder = None
                 for name in zf.namelist():
                     if name.endswith('/bin/ffmpeg.exe'):
                         bin_folder = name.rsplit('ffmpeg.exe', 1)[0]
                         break
+
+                if not bin_folder:
+                    raise RuntimeError("download did not contain ffmpeg binaries")
 
                 os.makedirs(ffmpeg_dir, exist_ok=True)
 
@@ -244,7 +295,7 @@ class FFmpegSetupDialog:
 class AudiofyApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("audiofy")
+        self.root.title(f"audiofy {APP_VERSION}")
         self.root.geometry("420x380")
         self.root.configure(bg="#1a1a2e")
         self.root.resizable(False, False)
@@ -259,6 +310,7 @@ class AudiofyApp:
         self.ffmpeg = None
         self.ffprobe = None
         self.cancel_flag = False
+        self.process = None
 
         # styling
         style = ttk.Style()
@@ -348,6 +400,7 @@ class AudiofyApp:
             width=8
         )
         self.format_combo.pack()
+        self.format_combo.bind("<<ComboboxSelected>>", self.on_format_changed)
 
         # quality selector
         quality_frame = tk.Frame(controls, bg="#1a1a2e")
@@ -396,6 +449,7 @@ class AudiofyApp:
 
         # check for ffmpeg after window is shown
         self.root.after(100, self.check_ffmpeg)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def check_ffmpeg(self):
         """Check for ffmpeg on startup"""
@@ -478,10 +532,29 @@ class AudiofyApp:
             return 0
 
     def format_time(self, seconds):
-        """Format as seconds countdown"""
-        if seconds < 0:
-            return "--"
-        return f"{int(seconds // 60)}s"
+        return format_duration(seconds)
+
+    def on_format_changed(self, event=None):
+        """Bitrate only applies to MP3 output."""
+        if self.format_var.get() == "mp3":
+            self.quality_combo.config(state="readonly")
+        else:
+            self.quality_combo.config(state="disabled")
+
+    def cancel_conversion(self):
+        self.cancel_flag = True
+        self.convert_btn.config(state="disabled", text="canceling...", bg="#555")
+        self.status.config(text="canceling after current operation...", fg="#ffb347")
+        process = self.process
+        if process and process.poll() is None:
+            process.terminate()
+
+    def close(self):
+        self.cancel_flag = True
+        process = self.process
+        if process and process.poll() is None:
+            process.terminate()
+        self.root.destroy()
 
     def convert(self):
         if not self.ffmpeg:
@@ -493,18 +566,20 @@ class AudiofyApp:
             return
 
         self.cancel_flag = False
-        self.convert_btn.config(state="disabled", bg="#555")
-        self.progress_var.set(0)
-        threading.Thread(target=self._convert_thread, daemon=True).start()
-
-    def _convert_thread(self):
         fmt = self.format_var.get()
         bitrate = self.quality_var.get().split()[0]
-        total_files = len(self.files)
+        files = list(self.files)
+        self.convert_btn.config(text="cancel", command=self.cancel_conversion, bg="#ff6b6b")
+        self.progress_var.set(0)
+        threading.Thread(target=self._convert_thread, args=(files, fmt, bitrate), daemon=True).start()
+
+    def _convert_thread(self, files, fmt, bitrate):
+        total_files = len(files)
         done = 0
         errors = 0
+        failures = []
 
-        for file_idx, filepath in enumerate(self.files):
+        for file_idx, filepath in enumerate(files):
             if self.cancel_flag:
                 break
 
@@ -518,23 +593,12 @@ class AudiofyApp:
                 self.status.config(text=f"[{i+1}/{t}] {n}", fg="#888"))
 
             input_path = Path(filepath)
-            output_path = input_path.with_suffix(f".{fmt}")
-
-            args = [self.ffmpeg, "-i", str(input_path), "-vn"]
-
-            if fmt == "mp3":
-                args += ["-acodec", "libmp3lame", "-b:a", f"{bitrate}k"]
-            elif fmt == "ogg":
-                args += ["-acodec", "libvorbis", "-q:a", "8"]
-            elif fmt == "flac":
-                args += ["-acodec", "flac", "-compression_level", "8"]
-            elif fmt == "wav":
-                args += ["-acodec", "pcm_s24le"]
-
-            args += ["-map_metadata", "-1", "-y", str(output_path)]
+            output_path = get_output_path(input_path, fmt)
+            args = build_ffmpeg_args(self.ffmpeg, input_path, output_path, fmt, bitrate)
 
             try:
-                process = subprocess.Popen(
+                started_at = time.monotonic()
+                self.process = subprocess.Popen(
                     args,
                     stderr=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
@@ -545,9 +609,12 @@ class AudiofyApp:
                 # read stderr for progress
                 time_pattern = re.compile(r'time=(\d+:\d+:\d+\.\d+)')
 
-                for line in process.stderr:
+                error_tail = []
+                for line in self.process.stderr:
+                    error_tail.append(line.strip())
+                    error_tail = error_tail[-8:]
                     if self.cancel_flag:
-                        process.terminate()
+                        self.process.terminate()
                         break
 
                     match = time_pattern.search(line)
@@ -558,37 +625,49 @@ class AudiofyApp:
                         # overall progress: completed files + current file progress
                         overall = ((file_idx + file_progress / 100) / total_files) * 100
 
-                        remaining = ((duration - current_time) / max(current_time, 0.1)) * current_time
+                        elapsed = time.monotonic() - started_at
+                        speed = current_time / max(elapsed, 0.1)
+                        remaining = (duration - current_time) / max(speed, 0.01)
                         remaining_str = self.format_time(remaining) if current_time > 0.5 else "calculating..."
 
                         self.root.after(0, lambda p=overall, r=remaining_str:
                             self._update_progress(p, r))
 
-                process.wait()
+                self.process.wait()
 
-                if process.returncode == 0:
+                if self.process.returncode == 0:
                     done += 1
-                else:
+                elif not self.cancel_flag:
+                    output_path.unlink(missing_ok=True)
+                    failures.append(f"{input_path.name}: {error_tail[-1] if error_tail else 'conversion failed'}")
                     errors += 1
+                else:
+                    output_path.unlink(missing_ok=True)
 
             except Exception as e:
                 errors += 1
+                failures.append(f"{input_path.name}: {e}")
+            finally:
+                self.process = None
 
-        self.root.after(0, self._convert_done, done, errors)
+        self.root.after(0, self._convert_done, done, errors, failures, self.cancel_flag)
 
     def _update_progress(self, percent, remaining):
         self.progress_var.set(percent)
         self.progress_label.config(text=f"{percent:.0f}% - {remaining} remaining")
 
-    def _convert_done(self, done, errors):
-        self.convert_btn.config(state="normal", bg="#00d4aa")
-        self.progress_var.set(100 if errors == 0 else 0)
+    def _convert_done(self, done, errors, failures, canceled):
+        self.convert_btn.config(state="normal", text="convert", command=self.convert, bg="#00d4aa")
+        self.progress_var.set(100 if errors == 0 and not canceled else 0)
         self.progress_label.config(text="")
 
-        if errors == 0:
+        if canceled:
+            self.status.config(text=f"canceled - {done} file{'s' if done != 1 else ''} converted", fg="#ffb347")
+        elif errors == 0:
             self.status.config(text=f"done - {done} file{'s' if done != 1 else ''} converted", fg="#00d9a0")
         else:
             self.status.config(text=f"{done} converted, {errors} failed", fg="#ffb347")
+            messagebox.showerror("conversion errors", "\n\n".join(failures))
 
         self.files = []
         self.drop_label.config(text="drop files here\nor click to browse", fg="#666")

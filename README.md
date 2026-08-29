@@ -1,6 +1,6 @@
 # Audiofy
 
-![Status](https://img.shields.io/badge/status-100%25-brightgreen)
+![Version](https://img.shields.io/badge/version-2_in_development-00d4aa)
 ![Platform](https://img.shields.io/badge/platform-Windows-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -13,16 +13,9 @@ Extract audio from video files. Drop a movie, get an mp3.
 - Drop files or click to browse
 - Pick format, hit convert
 
-**Command line:**
-```
-audiofy video.mp4              # mp3 at 320kbps
-audiofy video.mp4 ogg          # ogg vorbis
-audiofy video.mp4 flac         # lossless
-audiofy video.mp4 wav          # uncompressed
-audiofy video.mp4 all          # all three
-```
+Output appears next to the original file. Audiofy never overwrites an existing file; if a name is already used, it creates a numbered name such as `movie (1).mp3`.
 
-Output appears next to the original file.
+On first launch, Audiofy looks for FFmpeg in its bundled files, its app-data folder, and the system `PATH`. If it cannot find FFmpeg, the setup dialog can download it or use a folder you select.
 
 ## Formats
 
@@ -33,10 +26,12 @@ Output appears next to the original file.
 | flac | lossless archival, audiophile stuff |
 | wav | raw uncompressed, editing software |
 
-## Distributing
+## Development
 
-Give someone the `audiofy-portable.zip`. They unzip it and either:
-- Run `audiofy.exe` directly (portable)
-- Run `install.bat` for shortcuts
+Run the tests with:
 
-No dependencies - ffmpeg is bundled.
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Version 2 work is documented in [CHANGELOG.md](CHANGELOG.md). The GUI requires Python with Tkinter during development. Drag and drop additionally uses `windnd`; file browsing still works without it. FFmpeg and FFprobe are required for conversion.
